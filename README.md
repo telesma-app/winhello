@@ -3,25 +3,11 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/telesma-app/winhello.svg)](https://pkg.go.dev/github.com/telesma-app/winhello)
 [![Go](https://github.com/telesma-app/winhello/actions/workflows/go.yml/badge.svg)](https://github.com/telesma-app/winhello/actions/workflows/go.yml)
 
-`telesma-app/winhello` provides cgo-free Go bindings to the Windows WebAuthn API
-for Windows Hello biometrics and external security keys.
+Go bindings for Windows Hello and external security keys via the Windows WebAuthn API.
+Requires Windows 10 or later (`amd64` or `arm64`) and [Go 1.27.3+](go.mod). No cgo required.
 
 > [!WARNING]
-> This module is under active development. Its public API may change during `v0.x`.
-
-## Features
-
-- WebAuthn credential creation, assertions and platform credential management.
-- Windows Hello availability and WebAuthn API version queries.
-- WebAuthn extensions including `hmac-secret`, `prf` and `credBlob`.
-- Native Windows calls without a C toolchain.
-- A `hiddenwindow` package for operations requiring a window handle.
-
-## Platform support
-
-64-bit Windows 10 or later (`amd64` and `arm64`).
-Individual API methods and extensions depend on the Windows WebAuthn API version
-and the selected authenticator.
+> The public API may change during `v0.x`.
 
 ## Installation
 
@@ -29,15 +15,24 @@ and the selected authenticator.
 go get github.com/telesma-app/winhello@latest
 ```
 
-The repository and Go module moved from `github.com/go-ctap/winhello` to
-`github.com/telesma-app/winhello`. To update an existing project, replace the old
-prefix in imports (including subpackages), run the command above, then `go mod tidy`.
+`@latest` installs a release. This README tracks `master`.
 
-See [`go.mod`](go.mod) for the required Go version.
+### Migrating from go-ctap
+
+Update imports, remove any `replace` for `github.com/go-ctap/winhello`,
+then run the command above and `go mod tidy`.
+
+| Usage | Import |
+| --- | --- |
+| `github.com/go-ctap/winhello` (before v0.2.0) | `github.com/telesma-app/winhello` |
+| Descriptors, hints, transports and entities from `ctaphid/pkg/webauthntypes` | `github.com/telesma-app/ctap/credential` |
+| Extension inputs | `github.com/telesma-app/ctap/webauthn` |
+| Hidden window | `github.com/telesma-app/winhello/pkg/hiddenwindow` (omit `/pkg` on v0.2.1) |
+
+If your fork provided `window.GetForegroundWindow`, use your own window handle
+or `windows.GetForegroundWindow()` from `golang.org/x/sys/windows`. Check for a zero handle.
 
 ## Quick start
-
-On Windows, query the native API version and Windows Hello availability:
 
 ```go
 package main
@@ -60,13 +55,42 @@ func main() {
 }
 ```
 
+`APIVersionNumber() == 0` replaces the `InitError` check in some forks.
+Use `errors.Is(err, errors.ErrUnsupported)` for missing APIs or features.
+Handle user cancellation separately. External keys can work without Windows Hello.
+
+## Request options
+
+`MakeCredential` and `GetAssertion` round positive timeouts up to milliseconds.
+Windows treats the timeout as a hint. Zero selects the default.
+Negative timeouts and values over 4,294,967,295 ms fail.
+Embedded NULs in Windows strings return an error wrapping `syscall.EINVAL`.
+
+| Minimum WebAuthn API | Feature |
+| --- | --- |
+| 1 | External security keys and credential allow/exclude lists |
+| 2 | `credProtect` |
+| 3 | `credBlob`, `minPinLength` and enterprise attestation |
+| 4 | PRF or `hmac-secret` evaluation during authentication, private browsing |
+| 5 | `largeBlob` support and operations |
+| 6 | Enable PRF at registration |
+| 7 | Autofill and JSON extensions |
+| 8 | Credential hints, PRF evaluation at registration, `hmac-secret-mc` and third-party payment |
+| 9 | Explicit authenticator ID, remote web origin and request/creation options JSON |
+
+On API versions below 8, credential hints are ignored.
+Use `WinHelloAuthenticatorAttachmentCrossPlatform` to request an external key.
+
+At registration, `largeBlob` requires API 5 and `RequireResidentKey: true`.
+Otherwise the library omits `preferred` and rejects `required`. If Windows creates
+a credential without required support, `MakeCredential` returns **both** a response
+and an error wrapping `errors.ErrUnsupported`. Use `response.CredentialID` for cleanup.
+
 ## Examples
 
-Run `go run ./cmd/example` on Windows. [`cmd/example/main.go`](cmd/example/main.go) creates a
-Windows Hello passkey for `example.org`, then uses it with `GetAssertion`.
-Both steps require user interaction. The example deletes its demo passkey when it finishes.
-It uses placeholder client data for a local API demonstration; a real application
-must supply its own client data and validate the registration and assertion responses.
+`go run ./cmd/example` creates a Windows Hello passkey for `example.org`, uses it
+and attempts to delete it. The [example](cmd/example/main.go) uses placeholder
+client data. Supply your own challenge and validate both responses in production.
 
 ### WinHello Passkey Demo
 
@@ -108,6 +132,8 @@ trusted `CN=GoPass` certificate, and install it with
 Run `App\plugin.exe register`. Uninstall the loose package before switching
 layouts. [Microsoft sparse MSIX guide](https://learn.microsoft.com/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)
 
+For assertion field overrides, see [`CTAPCBORGetAssertionResponse`](types_plugin_windows.go).
+
 ## API coverage
 
 - [x] WebAuthNAuthenticatorGetAssertion
@@ -128,7 +154,8 @@ layouts. [Microsoft sparse MSIX guide](https://learn.microsoft.com/windows/apps/
 
 ## Development
 
-Run tests and static checks in PowerShell on Windows:
+Default tests run without an authenticator. Hidden window tests need a Windows
+desktop. Plugin encoding tests skip unavailable Windows exports.
 
 ```powershell
 go test ./...
@@ -136,17 +163,26 @@ go vet ./...
 go mod tidy -diff
 ```
 
-Interactive tests create and delete credentials. Use a test authenticator or
-Windows account:
+### Interactive tests
+
+Use a test account and a dedicated PRF-capable key. The platform test creates
+and deletes its own passkey. The external key test compares two PRF evaluations
+on a fresh non-resident credential. Interrupting a test can prevent cleanup.
 
 ```powershell
 $env:WINHELLO_TESTS = '1'
-go test -v .
+try {
+    go test -count=1 -v -run '^(TestPlatformCredentialLifecycle|TestCrossPlatformPRF)$' .
+} finally {
+    Remove-Item Env:WINHELLO_TESTS
+}
 ```
 
-Plugin integration tests require a Windows account with the test plugin installed and enabled. Set `WINHELLO_PLUGIN_TESTS=1` to run them.
+For plugin tests, enable the demo provider and set `WINHELLO_PLUGIN_TESTS=1`
+only for `go test -count=1 -v -run '^TestPlugin' .`. The metadata test adds
+and removes a single test entry.
 
-To cross-compile from macOS or Linux:
+### Cross-compiling from macOS or Linux
 
 ```sh
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...

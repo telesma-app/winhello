@@ -1,6 +1,7 @@
 package winhello
 
 type currentVersion struct {
+	api                                uint32
 	rpEntityInformation                uint32
 	userEntityInformation              uint32
 	clientData                         uint32
@@ -23,6 +24,7 @@ func availableVersions(ver uint32) *currentVersion {
 	}
 
 	baseline := &currentVersion{
+		api:                     ver,
 		rpEntityInformation:     1,
 		userEntityInformation:   1,
 		clientData:              1,

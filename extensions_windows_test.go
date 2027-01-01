@@ -55,7 +55,7 @@ func TestGetPRFValidation(t *testing.T) {
 		{"missing_credential_first", webauthn.AuthenticationExtensionsPRFInputs{EvalByCredential: map[string]webauthn.AuthenticationExtensionsPRFValues{"-w": {}}}, allowed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			opts, err := getAssertionOptions(tt.allowList, &webauthn.GetAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: tt.inputs}}, nil)
+			opts, err := availableVersions(9).getAssertionOptions(tt.allowList, &webauthn.GetAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: tt.inputs}}, nil)
 			require.Error(t, err)
 			assert.Nil(t, opts)
 		})
@@ -69,7 +69,7 @@ func TestPRFPassesUnhashedEmptyAndCredentialSpecificInputs(t *testing.T) {
 			"AQ": {First: []byte("one")}, "Ag": {First: []byte("two"), Second: []byte{}},
 		},
 	}
-	opts, err := getAssertionOptions([]credential.PublicKeyCredentialDescriptor{{ID: []byte{1}}, {ID: []byte{2}}}, &webauthn.GetAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: inputs}}, nil)
+	opts, err := availableVersions(9).getAssertionOptions([]credential.PublicKeyCredentialDescriptor{{ID: []byte{1}}, {ID: []byte{2}}}, &webauthn.GetAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: inputs}}, nil)
 	require.NoError(t, err)
 	assert.Zero(t, opts.DwFlags) // Windows applies the PRF domain hash.
 	global := opts.PHmacSecretSaltValues.PGlobalHmacSalt
@@ -99,8 +99,8 @@ func TestPRFPassesUnhashedEmptyAndCredentialSpecificInputs(t *testing.T) {
 	}
 
 	create := &webauthn.CreateAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: webauthn.AuthenticationExtensionsPRFInputs{Eval: inputs.Eval}}}
-	require.NoError(t, validateMakeCredentialExtensions(create, nil))
-	native := makeCredentialOptions(nil, create, nil)
+	native, err := availableVersions(9).makeCredentialOptions(nil, create, nil)
+	require.NoError(t, err)
 	assert.NotNil(t, native.PPRFGlobalEval.PbFirst)
 	assert.NotNil(t, native.PPRFGlobalEval.PbSecond)
 	assert.Zero(t, native.DwFlags)
@@ -112,17 +112,17 @@ func TestGetHMACSaltValidation(t *testing.T) {
 		{Salt1: make([]byte, 32), Salt2: []byte{}},
 		{Salt1: make([]byte, 32), Salt2: make([]byte, 31)},
 	} {
-		_, err := getAssertionOptions(nil, &webauthn.GetAuthenticationExtensionsClientInputs{GetHMACSecretInputs: &webauthn.GetHMACSecretInputs{HMACGetSecret: salts}}, nil)
+		_, err := availableVersions(9).getAssertionOptions(nil, &webauthn.GetAuthenticationExtensionsClientInputs{GetHMACSecretInputs: &webauthn.GetHMACSecretInputs{HMACGetSecret: salts}}, nil)
 		require.Error(t, err)
 	}
 
 	inputs := &webauthn.GetAuthenticationExtensionsClientInputs{GetHMACSecretInputs: &webauthn.GetHMACSecretInputs{HMACGetSecret: webauthn.HMACGetSecretInput{Salt1: bytes.Repeat([]byte{1}, 32)}}}
-	opts, err := getAssertionOptions(nil, inputs, nil)
+	opts, err := availableVersions(9).getAssertionOptions(nil, inputs, nil)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(WinHelloAuthenticatorHMACSecretValuesFlag), opts.DwFlags)
 
 	inputs.PRFInputs = &webauthn.PRFInputs{}
-	_, err = getAssertionOptions(nil, inputs, nil)
+	_, err = availableVersions(9).getAssertionOptions(nil, inputs, nil)
 	require.Error(t, err)
 }
 
@@ -135,20 +135,22 @@ func TestLargeBlobOptions(t *testing.T) {
 
 		for _, preferResidentKey := range []bool{false, true} {
 			resident := &AuthenticatorMakeCredentialOptions{RequireResidentKey: true, PreferResidentKey: preferResidentKey}
-			require.NoError(t, validateMakeCredentialExtensions(inputs, resident))
-			native := makeCredentialOptions(nil, inputs, resident)
+			native, err := availableVersions(9).makeCredentialOptions(nil, inputs, resident)
+			require.NoError(t, err)
 			assert.Equal(t, uint32(tt.want), native.DwLargeBlobSupport)
 			assert.Equal(t, int32(1), native.BRequireResidentKey)
-			assert.Equal(t, boolToInt32(preferResidentKey), native.BPreferResidentKey)
+
+			wantPrefer := preferResidentKey && tt.want != WinHelloLargeBlobSupportRequired
+			assert.Equal(t, boolToInt32(wantPrefer), native.BPreferResidentKey)
 		}
 
 		for _, opts := range []*AuthenticatorMakeCredentialOptions{nil, {}, {PreferResidentKey: true}} {
-			err := validateMakeCredentialExtensions(inputs, opts)
+			native, err := availableVersions(9).makeCredentialOptions(nil, inputs, opts)
 			if tt.support == extension.LargeBlobSupportRequired {
 				require.ErrorIs(t, err, errors.ErrUnsupported)
 			} else {
 				require.NoError(t, err)
-				assert.Zero(t, makeCredentialOptions(nil, inputs, opts).DwLargeBlobSupport)
+				assert.Zero(t, native.DwLargeBlobSupport)
 			}
 		}
 
@@ -166,7 +168,7 @@ func TestLargeBlobOptions(t *testing.T) {
 		{webauthn.AuthenticationExtensionsLargeBlobInputs{Write: []byte{}}, WinHelloCredentialLargeBlobOperationSet},
 		{webauthn.AuthenticationExtensionsLargeBlobInputs{Write: []byte("data")}, WinHelloCredentialLargeBlobOperationSet}} {
 		inputs := &webauthn.GetAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{LargeBlob: tt.input}}
-		native, err := getAssertionOptions(allow, inputs, nil)
+		native, err := availableVersions(9).getAssertionOptions(allow, inputs, nil)
 		require.NoError(t, err)
 		assert.Equal(t, uint32(tt.operation), native.DwCredLargeBlobOperation)
 
@@ -175,14 +177,14 @@ func TestLargeBlobOptions(t *testing.T) {
 			assert.Equal(t, tt.input.Write, unsafe.Slice(native.PbCredLargeBlob, native.CbCredLargeBlob))
 		}
 
-		_, err = getAssertionOptions(allow, inputs, &AuthenticatorGetAssertionOptions{CredentialLargeBlobOperation: WinHelloCredentialLargeBlobOperationDelete})
+		_, err = availableVersions(9).getAssertionOptions(allow, inputs, &AuthenticatorGetAssertionOptions{CredentialLargeBlobOperation: WinHelloCredentialLargeBlobOperationDelete})
 		require.Error(t, err)
 	}
 
 	for _, input := range []webauthn.AuthenticationExtensionsLargeBlobInputs{
 		{Support: extension.LargeBlobSupportPreferred}, {Read: new(false), Write: []byte{}}, {Write: []byte{}},
 	} {
-		_, err := getAssertionOptions(nil, &webauthn.GetAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{LargeBlob: input}}, nil)
+		_, err := availableVersions(9).getAssertionOptions(nil, &webauthn.GetAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{LargeBlob: input}}, nil)
 		require.Error(t, err)
 	}
 }
@@ -196,7 +198,7 @@ func TestLargeBlobOutputs(t *testing.T) {
 			DwVersion: 4, PwszFormatType: windows.StringToUTF16Ptr("none"),
 			CbAuthenticatorData: uint32(len(authData)), PbAuthenticatorData: unsafe.SliceData(authData), BLargeBlobSupported: boolToInt32(supported),
 		}
-		resp, err := native.ToMakeCredentialResponse(&webauthn.CreateAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{}})
+		resp, err := native.toMakeCredentialResponse(&webauthn.CreateAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{}}, false)
 		require.NoError(t, err)
 		require.NotNil(t, resp.ExtensionOutputs.LargeBlobOutputs)
 		assert.Equal(t, new(supported), resp.ExtensionOutputs.LargeBlob.Supported)
@@ -240,13 +242,130 @@ func TestUnsupportedExtensionsAndPaymentRegistration(t *testing.T) {
 		{PreviewSignInputs: &webauthn.PreviewSignInputs{}},
 		{PaymentInputs: &webauthn.PaymentInputs{Payment: webauthn.AuthenticationExtensionsPaymentInputs{IsPayment: true}}},
 	} {
-		_, err := getAssertionOptions(nil, inputs, nil)
+		_, err := availableVersions(9).getAssertionOptions(nil, inputs, nil)
 		require.ErrorIs(t, err, errors.ErrUnsupported)
 	}
 
 	for _, enabled := range []bool{false, true} {
 		inputs := &webauthn.CreateAuthenticationExtensionsClientInputs{PaymentInputs: &webauthn.PaymentInputs{Payment: webauthn.AuthenticationExtensionsPaymentInputs{IsPayment: enabled}}}
-		require.NoError(t, validateMakeCredentialExtensions(inputs, nil))
-		assert.Equal(t, boolToInt32(enabled), makeCredentialOptions(nil, inputs, nil).BThirdPartyPayment)
+		native, err := availableVersions(9).makeCredentialOptions(nil, inputs, nil)
+		require.NoError(t, err)
+		assert.Equal(t, boolToInt32(enabled), native.BThirdPartyPayment)
+	}
+}
+
+func TestLargeBlobAPIBoundaries(t *testing.T) {
+	resident := &AuthenticatorMakeCredentialOptions{RequireResidentKey: true}
+	makeInputs := func(support extension.LargeBlobSupport) *webauthn.CreateAuthenticationExtensionsClientInputs {
+		return &webauthn.CreateAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{
+			LargeBlob: webauthn.AuthenticationExtensionsLargeBlobInputs{Support: support},
+		}}
+	}
+	required := makeInputs(extension.LargeBlobSupportRequired)
+	preferred := makeInputs(extension.LargeBlobSupportPreferred)
+	read := &webauthn.GetAuthenticationExtensionsClientInputs{LargeBlobInputs: &webauthn.LargeBlobInputs{
+		LargeBlob: webauthn.AuthenticationExtensionsLargeBlobInputs{Read: new(true)},
+	}}
+	rawRequired := &AuthenticatorMakeCredentialOptions{RequireResidentKey: true, LargeBlobSupport: WinHelloLargeBlobSupportRequired}
+	rawPreferred := &AuthenticatorMakeCredentialOptions{RequireResidentKey: true, LargeBlobSupport: WinHelloLargeBlobSupportPreferred}
+	rawDelete := &AuthenticatorGetAssertionOptions{CredentialLargeBlobOperation: WinHelloCredentialLargeBlobOperationDelete}
+
+	for api := uint32(1); api < 5; api++ {
+		v := availableVersions(api)
+		_, err := v.makeCredentialOptions(nil, required, resident)
+		require.ErrorIs(t, err, errors.ErrUnsupported)
+		_, err = v.makeCredentialOptions(nil, nil, rawRequired)
+		require.ErrorIs(t, err, errors.ErrUnsupported)
+		opts, err := v.makeCredentialOptions(nil, preferred, resident)
+		require.NoError(t, err)
+		assert.Zero(t, opts.DwLargeBlobSupport)
+		opts, err = v.makeCredentialOptions(nil, nil, rawPreferred)
+		require.NoError(t, err)
+		assert.Zero(t, opts.DwLargeBlobSupport)
+
+		_, err = v.getAssertionOptions(nil, read, nil)
+		require.ErrorIs(t, err, errors.ErrUnsupported)
+		_, err = v.getAssertionOptions(nil, nil, rawDelete)
+		require.ErrorIs(t, err, errors.ErrUnsupported)
+	}
+
+	v := availableVersions(5)
+	opts, err := v.makeCredentialOptions(nil, required, resident)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(WinHelloLargeBlobSupportRequired), opts.DwLargeBlobSupport)
+	_, err = v.makeCredentialOptions(nil, nil, &AuthenticatorMakeCredentialOptions{LargeBlobSupport: WinHelloLargeBlobSupportRequired})
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+
+	rawRequired.PreferResidentKey = true
+	opts, err = v.makeCredentialOptions(nil, nil, rawRequired)
+	require.NoError(t, err)
+	assert.Zero(t, opts.BPreferResidentKey)
+	assert.Equal(t, int32(1), opts.BRequireResidentKey)
+	assert.True(t, rawRequired.PreferResidentKey)
+
+	_, err = v.getAssertionOptions(nil, read, nil)
+	require.NoError(t, err)
+	_, err = v.getAssertionOptions(nil, nil, rawDelete)
+	require.NoError(t, err)
+}
+
+func TestRequiredLargeBlobResult(t *testing.T) {
+	raw := make([]byte, 37)
+	raw[32] = 1
+	id := []byte{1, 2}
+	native := _WEBAUTHN_CREDENTIAL_ATTESTATION{
+		DwVersion: 4, PwszFormatType: windows.StringToUTF16Ptr("none"),
+		CbAuthenticatorData: uint32(len(raw)), PbAuthenticatorData: unsafe.SliceData(raw),
+		CbCredentialId: uint32(len(id)), PbCredentialId: unsafe.SliceData(id),
+	}
+	resp, err := native.toMakeCredentialResponse(nil, true)
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	require.NotNil(t, resp)
+	assert.Equal(t, id, resp.CredentialID)
+
+	native.BLargeBlobSupported = 1
+	_, err = native.toMakeCredentialResponse(nil, true)
+	require.NoError(t, err)
+
+	native.DwVersion = 3
+	_, err = native.toMakeCredentialResponse(nil, true)
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+}
+
+func TestVersionedExtensions(t *testing.T) {
+	eval := webauthn.AuthenticationExtensionsPRFInputs{Eval: webauthn.AuthenticationExtensionsPRFValues{First: []byte{}}}
+	for _, tc := range []struct {
+		name   string
+		api    uint32
+		create webauthn.CreateAuthenticationExtensionsClientInputs
+	}{
+		{"credProtect", 2, webauthn.CreateAuthenticationExtensionsClientInputs{CreateCredentialProtectionInputs: &webauthn.CreateCredentialProtectionInputs{CredentialProtectionPolicy: extension.CredentialProtectionPolicyUserVerificationRequired}}},
+		{"credBlob", 3, webauthn.CreateAuthenticationExtensionsClientInputs{CreateCredentialBlobInputs: &webauthn.CreateCredentialBlobInputs{CredBlob: []byte{1}}}},
+		{"minPinLength", 3, webauthn.CreateAuthenticationExtensionsClientInputs{CreateMinPinLengthInputs: &webauthn.CreateMinPinLengthInputs{MinPinLength: true}}},
+		{"PRF enable", 6, webauthn.CreateAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{}}},
+		{"PRF eval", 8, webauthn.CreateAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: eval}}},
+		{"hmac-secret-mc", 8, webauthn.CreateAuthenticationExtensionsClientInputs{CreateHMACSecretMCInputs: &webauthn.CreateHMACSecretMCInputs{HMACGetSecret: webauthn.HMACGetSecretInput{Salt1: make([]byte, 32)}}}},
+		{"payment", 8, webauthn.CreateAuthenticationExtensionsClientInputs{PaymentInputs: &webauthn.PaymentInputs{Payment: webauthn.AuthenticationExtensionsPaymentInputs{IsPayment: true}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := availableVersions(tc.api-1).makeCredentialOptions(nil, &tc.create, nil)
+			require.ErrorIs(t, err, errors.ErrUnsupported)
+			_, err = availableVersions(tc.api).makeCredentialOptions(nil, &tc.create, nil)
+			require.NoError(t, err)
+		})
+	}
+
+	for _, tc := range []struct {
+		api uint32
+		get webauthn.GetAuthenticationExtensionsClientInputs
+	}{
+		{3, webauthn.GetAuthenticationExtensionsClientInputs{GetCredentialBlobInputs: &webauthn.GetCredentialBlobInputs{GetCredBlob: true}}},
+		{4, webauthn.GetAuthenticationExtensionsClientInputs{PRFInputs: &webauthn.PRFInputs{PRF: eval}}},
+		{4, webauthn.GetAuthenticationExtensionsClientInputs{GetHMACSecretInputs: &webauthn.GetHMACSecretInputs{HMACGetSecret: webauthn.HMACGetSecretInput{Salt1: make([]byte, 32)}}}},
+	} {
+		_, err := availableVersions(tc.api-1).getAssertionOptions(nil, &tc.get, nil)
+		require.ErrorIs(t, err, errors.ErrUnsupported)
+		_, err = availableVersions(tc.api).getAssertionOptions(nil, &tc.get, nil)
+		require.NoError(t, err)
 	}
 }

@@ -205,7 +205,6 @@ func (p *demoProvider) GetAssertion(
 		WinHelloGetAssertionResponse: &winhello.WinHelloGetAssertionResponse{
 			AuthenticatorGetAssertionResponse: resp,
 		},
-		UserInformation:     resp.User,
 		NumberOfCredentials: 1,
 		UserSelected:        1,
 	}, nil

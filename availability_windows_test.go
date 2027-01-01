@@ -129,6 +129,12 @@ func TestUnavailableWebAuthnAPI(t *testing.T) {
 				assert.ErrorIs(t, err, tt.want, operation.name)
 			}
 
+			_, err := GetAssertion(0, "example.org", nil, nil, nil, &AuthenticatorGetAssertionOptions{BrowserInPrivateMode: true})
+			assert.ErrorIs(t, err, tt.want)
+			_, err = MakeCredential(0, nil, credential.PublicKeyCredentialRpEntity{}, credential.PublicKeyCredentialUserEntity{},
+				nil, nil, nil, &AuthenticatorMakeCredentialOptions{BrowserInPrivateMode: true})
+			assert.ErrorIs(t, err, tt.want)
+
 			assert.Equal(t, "HRESULT 0x80090029", ErrorName(windows.NTE_NOT_SUPPORTED))
 			assert.Equal(t, windows.Handle(windows.NTE_NOT_SUPPORTED), W3CExceptionDOMError(windows.NTE_NOT_SUPPORTED))
 		})

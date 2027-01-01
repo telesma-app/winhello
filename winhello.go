@@ -57,8 +57,8 @@ func requireWebAuthn(procs ...*windows.LazyProc) error {
 }
 
 // GetAssertion authenticates with a credential for rpID.
-// extInputs and winHelloOpts may be nil to use the default options.
-// Unavailable APIs and unsupported client extensions return an error wrapping errors.ErrUnsupported.
+// Pass nil for extInputs and winHelloOpts to use the defaults.
+// Errors for unavailable APIs or features wrap [errors.ErrUnsupported].
 func GetAssertion(
 	hWnd windows.HWND,
 	rpID string,
@@ -67,9 +67,14 @@ func GetAssertion(
 	extInputs *webauthn.GetAuthenticationExtensionsClientInputs,
 	winHelloOpts *AuthenticatorGetAssertionOptions,
 ) (*WinHelloGetAssertionResponse, error) {
-	opts, err := getAssertionOptions(allowList, extInputs, winHelloOpts)
+	opts, err := currVer.getAssertionOptions(allowList, extInputs, winHelloOpts)
 	if err != nil {
 		return nil, err
+	}
+
+	rpIDPtr, err := windows.UTF16PtrFromString(rpID)
+	if err != nil {
+		return nil, fmt.Errorf("RP ID: %w", err)
 	}
 
 	if err := requireWebAuthn(procWebAuthNAuthenticatorGetAssertion, procWebAuthNFreeAssertion); err != nil {
@@ -80,7 +85,7 @@ func GetAssertion(
 
 	r1, _, _ := procWebAuthNAuthenticatorGetAssertion.Call(
 		uintptr(hWnd),
-		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(rpID))),
+		uintptr(unsafe.Pointer(rpIDPtr)),
 		uintptr(unsafe.Pointer(&_WEBAUTHN_CLIENT_DATA{
 			DwVersion:        currVer.clientData,
 			CbClientDataJSON: uint32(len(clientData)),
@@ -108,7 +113,7 @@ func GetAssertion(
 	return resp, nil
 }
 
-func getAssertionOptions(
+func (v *currentVersion) getAssertionOptions(
 	allowList []credential.PublicKeyCredentialDescriptor,
 	extInputs *webauthn.GetAuthenticationExtensionsClientInputs,
 	winHelloOpts *AuthenticatorGetAssertionOptions,
@@ -121,13 +126,16 @@ func getAssertionOptions(
 		winHelloOpts = &AuthenticatorGetAssertionOptions{}
 	}
 
+	timeout, err := timeoutMilliseconds(winHelloOpts.Timeout)
+	if err != nil {
+		return nil, err
+	}
+
 	opts := &_WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS{
-		DwVersion:                               currVer.authenticatorGetAssertionOptions,
-		DwTimeoutMilliseconds:                   uint32(winHelloOpts.Timeout.Milliseconds()),
-		CredentialList:                          _WEBAUTHN_CREDENTIALS{}, // basically deprecated, baseline supports pAllowCredentialList
+		DwVersion:                               v.authenticatorGetAssertionOptions,
+		DwTimeoutMilliseconds:                   timeout,
 		DwAuthenticatorAttachment:               uint32(winHelloOpts.AuthenticatorAttachment),
 		DwUserVerificationRequirement:           uint32(winHelloOpts.UserVerificationRequirement),
-		DwFlags:                                 0, // user only in version 8 for PRF Global Eval
 		DwCredLargeBlobOperation:                uint32(winHelloOpts.CredentialLargeBlobOperation),
 		CbCredLargeBlob:                         uint32(len(winHelloOpts.CredentialLargeBlob)),
 		PbCredLargeBlob:                         unsafe.SliceData(winHelloOpts.CredentialLargeBlob),
@@ -141,43 +149,35 @@ func getAssertionOptions(
 		PbAuthenticatorId:                       unsafe.SliceData(winHelloOpts.AuthenticatorID),
 	}
 
-	credExList := make([]*_WEBAUTHN_CREDENTIAL_EX, len(allowList))
-	for i, ex := range allowList {
-		credExList[i] = &_WEBAUTHN_CREDENTIAL_EX{
-			DwVersion:          currVer.credentialEx,
-			CbId:               uint32(len(ex.ID)),
-			PbId:               unsafe.SliceData(ex.ID),
-			PwszCredentialType: windows.StringToUTF16Ptr(string(ex.Type)),
-			DwTransports:       transportsToFlags(ex.Transports),
-		}
-	}
-
-	if len(credExList) > 0 {
-		opts.PAllowCredentialList = &_WEBAUTHN_CREDENTIAL_LIST{
-			CCredentials:  uint32(len(credExList)),
-			PpCredentials: unsafe.SliceData(credExList),
-		}
+	opts.PAllowCredentialList, err = v.credentialList(allowList)
+	if err != nil {
+		return nil, err
 	}
 
 	opts.PCancellationId = (*_GUID)(winHelloOpts.CancellationID)
 
-	if winHelloOpts.U2FAppID != "" {
-		opts.PwszU2fAppId = windows.StringToUTF16Ptr(winHelloOpts.U2FAppID)
+	opts.PwszU2fAppId, err = optionalUTF16(winHelloOpts.U2FAppID)
+	if err != nil {
+		return nil, fmt.Errorf("U2F AppID: %w", err)
+	}
+
+	if opts.PwszU2fAppId != nil {
 		opts.PbU2fAppId = new(int32)
 	}
 
-	if winHelloOpts.CredentialHints != nil {
-		credHints := make([]*uint16, len(winHelloOpts.CredentialHints))
-		for i, hint := range winHelloOpts.CredentialHints {
-			credHints[i] = windows.StringToUTF16Ptr(string(hint))
-		}
-
-		opts.CCredentialHints = uint32(len(credHints))
-		opts.PpwszCredentialHints = unsafe.SliceData(credHints)
+	hints, err := utf16List(winHelloOpts.CredentialHints)
+	if err != nil {
+		return nil, fmt.Errorf("credential hints: %w", err)
 	}
 
-	if winHelloOpts.RemoteWebOrigin != "" {
-		opts.PwszRemoteWebOrigin = windows.StringToUTF16Ptr(winHelloOpts.RemoteWebOrigin)
+	if opts.DwVersion >= 8 {
+		opts.CCredentialHints = uint32(len(winHelloOpts.CredentialHints))
+		opts.PpwszCredentialHints = hints
+	}
+
+	opts.PwszRemoteWebOrigin, err = optionalUTF16(winHelloOpts.RemoteWebOrigin)
+	if err != nil {
+		return nil, fmt.Errorf("remote web origin: %w", err)
 	}
 
 	if extInputs != nil {
@@ -261,12 +261,18 @@ func getAssertionOptions(
 		}
 	}
 
+	if err := v.checkGetOptions(opts, extInputs); err != nil {
+		return nil, err
+	}
+
 	return opts, nil
 }
 
 // MakeCredential creates a credential for rp and user.
-// extInputs and winHelloOpts may be nil to use the default options.
-// Unavailable APIs and unsupported client extensions return an error wrapping errors.ErrUnsupported.
+// Pass nil for extInputs and winHelloOpts to use the defaults.
+// Errors for unavailable APIs or features wrap [errors.ErrUnsupported].
+// If Windows creates a credential without required largeBlob support,
+// MakeCredential returns both the error and the response with the ID for cleanup.
 func MakeCredential(
 	hWnd windows.HWND,
 	clientData []byte,
@@ -277,42 +283,45 @@ func MakeCredential(
 	extInputs *webauthn.CreateAuthenticationExtensionsClientInputs,
 	winHelloOpts *AuthenticatorMakeCredentialOptions,
 ) (*WinHelloMakeCredentialResponse, error) {
-	if err := validateMakeCredentialExtensions(extInputs, winHelloOpts); err != nil {
+	opts, err := currVer.makeCredentialOptions(excludeList, extInputs, winHelloOpts)
+	if err != nil {
 		return nil, err
+	}
+
+	rpInfo, err := currVer.rpInformation(rp)
+	if err != nil {
+		return nil, err
+	}
+
+	userInfo, err := currVer.userInformation(user)
+	if err != nil {
+		return nil, err
+	}
+
+	coseCredentialParams := make([]_WEBAUTHN_COSE_CREDENTIAL_PARAMETER, len(pubKeyCredParams))
+	for i, param := range pubKeyCredParams {
+		typ, err := windows.UTF16PtrFromString(string(param.Type))
+		if err != nil {
+			return nil, fmt.Errorf("credential parameter %d type: %w", i, err)
+		}
+
+		coseCredentialParams[i] = _WEBAUTHN_COSE_CREDENTIAL_PARAMETER{
+			DwVersion:          currVer.coseCredentialParameter,
+			PwszCredentialType: typ,
+			LAlg:               int32(param.Algorithm),
+		}
 	}
 
 	if err := requireWebAuthn(procWebAuthNAuthenticatorMakeCredential, procWebAuthNFreeCredentialAttestation); err != nil {
 		return nil, err
 	}
 
-	coseCredentialParams := make([]_WEBAUTHN_COSE_CREDENTIAL_PARAMETER, len(pubKeyCredParams))
-	for i, param := range pubKeyCredParams {
-		coseCredentialParams[i] = _WEBAUTHN_COSE_CREDENTIAL_PARAMETER{
-			DwVersion:          currVer.coseCredentialParameter,
-			PwszCredentialType: windows.StringToUTF16Ptr(string(param.Type)),
-			LAlg:               int32(param.Algorithm),
-		}
-	}
-
-	opts := makeCredentialOptions(excludeList, extInputs, winHelloOpts)
-
 	var credAttestationPtr *_WEBAUTHN_CREDENTIAL_ATTESTATION
 
 	r1, _, _ := procWebAuthNAuthenticatorMakeCredential.Call(
 		uintptr(hWnd),
-		uintptr(unsafe.Pointer(&_WEBAUTHN_RP_ENTITY_INFORMATION{
-			DwVersion: currVer.rpEntityInformation,
-			PwszId:    windows.StringToUTF16Ptr(rp.ID),
-			PwszName:  windows.StringToUTF16Ptr(rp.Name),
-		})),
-		uintptr(unsafe.Pointer(&_WEBAUTHN_USER_ENTITY_INFORMATION{
-			DwVersion:       currVer.userEntityInformation,
-			CbId:            uint32(len(user.ID)),
-			PbId:            unsafe.SliceData(user.ID),
-			PwszName:        windows.StringToUTF16Ptr(user.Name),
-			PwszDisplayName: windows.StringToUTF16Ptr(user.DisplayName),
-			PwszIcon:        windows.StringToUTF16Ptr(user.Icon),
-		})),
+		uintptr(unsafe.Pointer(rpInfo)),
+		uintptr(unsafe.Pointer(userInfo)),
 		uintptr(unsafe.Pointer(&_WEBAUTHN_COSE_CREDENTIAL_PARAMETERS{
 			CCredentialParameters: uint32(len(coseCredentialParams)),
 			PCredentialParameters: unsafe.SliceData(coseCredentialParams),
@@ -332,27 +341,34 @@ func MakeCredential(
 
 	defer procWebAuthNFreeCredentialAttestation.Call(uintptr(unsafe.Pointer(credAttestationPtr))) //nolint:errcheck // Native function returns void; GetLastError is not meaningful.
 
-	return credAttestationPtr.ToMakeCredentialResponse(extInputs)
+	return credAttestationPtr.toMakeCredentialResponse(extInputs, opts.DwLargeBlobSupport == uint32(WinHelloLargeBlobSupportRequired))
 }
 
-func makeCredentialOptions(
+func (v *currentVersion) makeCredentialOptions(
 	excludeList []credential.PublicKeyCredentialDescriptor,
 	extInputs *webauthn.CreateAuthenticationExtensionsClientInputs,
 	winHelloOpts *AuthenticatorMakeCredentialOptions,
-) *_WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
+) (*_WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS, error) {
+	if err := validateMakeCredentialExtensions(extInputs, winHelloOpts); err != nil {
+		return nil, err
+	}
+
 	if winHelloOpts == nil {
 		winHelloOpts = &AuthenticatorMakeCredentialOptions{}
 	}
 
+	timeout, err := timeoutMilliseconds(winHelloOpts.Timeout)
+	if err != nil {
+		return nil, err
+	}
+
 	opts := &_WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS{
-		DwVersion:                                currVer.authenticatorMakeCredentialOptions,
-		DwTimeoutMilliseconds:                    uint32(winHelloOpts.Timeout.Milliseconds()),
-		CredentialList:                           _WEBAUTHN_CREDENTIALS{}, // basically deprecated, baseline supports pExcludeCredentialList
+		DwVersion:                                v.authenticatorMakeCredentialOptions,
+		DwTimeoutMilliseconds:                    timeout,
 		DwAuthenticatorAttachment:                uint32(winHelloOpts.AuthenticatorAttachment),
 		BRequireResidentKey:                      boolToInt32(winHelloOpts.RequireResidentKey),
 		DwUserVerificationRequirement:            uint32(winHelloOpts.UserVerificationRequirement),
 		DwAttestationConveyancePreference:        uint32(winHelloOpts.AttestationConveyancePreference),
-		DwFlags:                                  0, // user only in version 8 for PRF Global Eval
 		DwEnterpriseAttestation:                  uint32(winHelloOpts.EnterpriseAttestation),
 		DwLargeBlobSupport:                       uint32(winHelloOpts.LargeBlobSupport),
 		BPreferResidentKey:                       boolToInt32(winHelloOpts.PreferResidentKey),
@@ -366,46 +382,32 @@ func makeCredentialOptions(
 		PbAuthenticatorId:                        unsafe.SliceData(winHelloOpts.AuthenticatorID),
 	}
 
-	credExList := make([]*_WEBAUTHN_CREDENTIAL_EX, len(excludeList))
-	for i, ex := range excludeList {
-		credExList[i] = &_WEBAUTHN_CREDENTIAL_EX{
-			DwVersion:          currVer.credentialEx,
-			CbId:               uint32(len(ex.ID)),
-			PbId:               unsafe.SliceData(ex.ID),
-			PwszCredentialType: windows.StringToUTF16Ptr(string(ex.Type)),
-			DwTransports:       transportsToFlags(ex.Transports),
-		}
-	}
-
-	if len(credExList) > 0 {
-		opts.PExcludeCredentialList = &_WEBAUTHN_CREDENTIAL_LIST{
-			CCredentials:  uint32(len(credExList)),
-			PpCredentials: unsafe.SliceData(credExList),
-		}
+	opts.PExcludeCredentialList, err = v.credentialList(excludeList)
+	if err != nil {
+		return nil, err
 	}
 
 	opts.PCancellationId = (*_GUID)(winHelloOpts.CancellationID)
 
-	if winHelloOpts.CredentialHints != nil {
-		credHints := make([]*uint16, len(winHelloOpts.CredentialHints))
-		for i, hint := range winHelloOpts.CredentialHints {
-			credHints[i] = windows.StringToUTF16Ptr(string(hint))
-		}
-
-		opts.CCredentialHints = uint32(len(credHints))
-		opts.PpwszCredentialHints = unsafe.SliceData(credHints)
+	hints, err := utf16List(winHelloOpts.CredentialHints)
+	if err != nil {
+		return nil, fmt.Errorf("credential hints: %w", err)
 	}
 
-	if winHelloOpts.RemoteWebOrigin != "" {
-		opts.PwszRemoteWebOrigin = windows.StringToUTF16Ptr(winHelloOpts.RemoteWebOrigin)
+	if opts.DwVersion >= 8 {
+		opts.CCredentialHints = uint32(len(winHelloOpts.CredentialHints))
+		opts.PpwszCredentialHints = hints
+	}
+
+	opts.PwszRemoteWebOrigin, err = optionalUTF16(winHelloOpts.RemoteWebOrigin)
+	if err != nil {
+		return nil, fmt.Errorf("remote web origin: %w", err)
 	}
 
 	if extInputs != nil {
 		exts := make([]_WEBAUTHN_EXTENSION, 0)
 
-		// Windows rejects dwLargeBlobSupport=preferred/required unless bRequireResidentKey is TRUE.
-		// https://learn.microsoft.com/en-us/windows/win32/api/webauthn/ns-webauthn-webauthn_authenticator_make_credential_options#members
-		if extInputs.LargeBlobInputs != nil && winHelloOpts.RequireResidentKey {
+		if extInputs.LargeBlobInputs != nil {
 			opts.DwLargeBlobSupport = uint32(WinHelloLargeBlobSupportPreferred)
 			if extInputs.LargeBlob.Support == extension.LargeBlobSupportRequired {
 				opts.DwLargeBlobSupport = uint32(WinHelloLargeBlobSupportRequired)
@@ -514,7 +516,11 @@ func makeCredentialOptions(
 		}
 	}
 
-	return opts
+	if err := v.checkMakeOptions(opts, extInputs); err != nil {
+		return nil, err
+	}
+
+	return opts, nil
 }
 
 // CancelCurrentOperation cancels the operation using an ID obtained from CancellationID.
@@ -608,13 +614,13 @@ type WebAuthnCredentialDetails struct {
 // PlatformCredentialList lists platform credentials, optionally filtered by RP ID.
 // It returns an error wrapping errors.ErrUnsupported if the API is unavailable.
 func PlatformCredentialList(rpID string, browserInPrivateMode bool) ([]*WebAuthnCredentialDetails, error) {
-	if err := requireWebAuthn(procWebAuthNGetPlatformCredentialList, procWebAuthNFreePlatformCredentialList); err != nil {
-		return nil, err
+	rpIDPtr, err := optionalUTF16(rpID)
+	if err != nil {
+		return nil, fmt.Errorf("RP ID: %w", err)
 	}
 
-	var rpIDPtr *uint16
-	if rpID != "" {
-		rpIDPtr = windows.StringToUTF16Ptr(rpID)
+	if err := requireWebAuthn(procWebAuthNGetPlatformCredentialList, procWebAuthNFreePlatformCredentialList); err != nil {
+		return nil, err
 	}
 
 	var credDetailsListPtr *_WEBAUTHN_CREDENTIAL_DETAILS_LIST

@@ -26,6 +26,7 @@ func TestAvailableVersions(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("API_%d", tt.api), func(t *testing.T) {
 			want := currentVersion{
+				api:                 tt.api,
 				rpEntityInformation: 1, userEntityInformation: 1, clientData: 1,
 				coseCredentialParameter: 1, credential: 1, credentialEx: 1,
 				commonAttestation:                  1,

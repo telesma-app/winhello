@@ -62,7 +62,7 @@ func TestThirdPartyPaymentWithoutHMACSecret(t *testing.T) {
 		BThirdPartyPayment: 1,
 	}
 
-	resp, err := native.ToMakeCredentialResponse(nil)
+	resp, err := native.toMakeCredentialResponse(nil, false)
 	require.NoError(t, err)
 
 	assert.True(t, resp.ThirdPartyPayment)
@@ -92,9 +92,9 @@ func TestCredentialPropertiesResidentKeyPresence(t *testing.T) {
 				BResidentKey: tt.residentKey,
 			}
 
-			resp, err := native.ToMakeCredentialResponse(&webauthn.CreateAuthenticationExtensionsClientInputs{
+			resp, err := native.toMakeCredentialResponse(&webauthn.CreateAuthenticationExtensionsClientInputs{
 				CreateCredentialPropertiesInputs: &webauthn.CreateCredentialPropertiesInputs{CredentialProperties: tt.requested},
-			})
+			}, false)
 			require.NoError(t, err)
 
 			if !tt.requested {
@@ -128,7 +128,7 @@ func TestNativeMakeCredentialExtensionOutputs(t *testing.T) {
 		Extensions: _WEBAUTHN_EXTENSIONS{CExtensions: uint32(len(extensions)), PExtensions: unsafe.SliceData(extensions)},
 	}
 
-	resp, err := native.ToMakeCredentialResponse(nil)
+	resp, err := native.toMakeCredentialResponse(nil, false)
 	require.NoError(t, err)
 
 	require.NotNil(t, resp.ExtensionOutputs.CreateHMACSecretOutputs)

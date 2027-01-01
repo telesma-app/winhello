@@ -250,10 +250,13 @@ func (r *_WEBAUTHN_CTAPCBOR_GET_ASSERTION_REQUEST) ToGetAssertionRequest() (*CTA
 	return req, nil
 }
 
+// CTAPCBORGetAssertionResponse overrides the embedded response with non-nil
+// fields and a nonzero NumberOfCredentials.
 type CTAPCBORGetAssertionResponse struct {
 	*WinHelloGetAssertionResponse
-	UserInformation             *credential.PublicKeyCredentialUserEntity
-	NumberOfCredentials         uint
+	UserInformation     *credential.PublicKeyCredentialUserEntity
+	NumberOfCredentials uint
+	// UserSelected forces false (-1) or true (1). Zero inherits true or omits the field.
 	UserSelected                int
 	LargeBlobKey                []byte
 	UnsignedExtensionOutputsRaw []byte

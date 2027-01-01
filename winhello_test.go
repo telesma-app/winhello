@@ -3,12 +3,14 @@
 package winhello
 
 import (
+	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"log/slog"
 	"os"
+	"slices"
 	"testing"
 
-	"github.com/goforj/godump"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/telesma-app/ctap/cose"
@@ -18,252 +20,154 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var (
-	hWnd windows.HWND
-)
+func requireInteractiveTest(t *testing.T) {
+	t.Helper()
 
-func runWinHelloTests() bool {
-	env := os.Getenv("WINHELLO_TESTS")
-	return env == "true" || env == "1"
+	if enabled := os.Getenv("WINHELLO_TESTS"); enabled != "1" && enabled != "true" {
+		t.Skip("WINHELLO_TESTS is not set")
+	}
 }
 
-func TestMain(m *testing.M) {
-	if !runWinHelloTests() {
-		m.Run()
+func interactiveWindow(t *testing.T) windows.HWND {
+	t.Helper()
+	requireInteractiveTest(t)
+
+	wnd, err := hiddenwindow.New(slog.New(slog.DiscardHandler), "WebAuthn Tests")
+	require.NoError(t, err)
+	t.Cleanup(wnd.Close)
+
+	return wnd.WindowHandle()
+}
+
+func cleanupTestCredential(t *testing.T, id []byte, remove func([]byte) error) {
+	t.Helper()
+	require.NotEmpty(t, id)
+	owned := bytes.Clone(id)
+
+	t.Cleanup(func() { assert.NoError(t, remove(owned)) })
+}
+
+func TestCleanupUsesCreatedCredentialID(t *testing.T) {
+	var removed [][]byte
+
+	t.Run("create", func(t *testing.T) {
+		id := []byte{1, 0, 255}
+		cleanupTestCredential(t, id, func(target []byte) error {
+			removed = append(removed, target)
+			return nil
+		})
+		clear(id)
+		require.Empty(t, removed)
+	})
+	assert.Equal(t, [][]byte{{1, 0, 255}}, removed)
+}
+
+const testRPID = "example.org"
+
+func createTestCredential(t *testing.T, hwnd windows.HWND, attachment WinHelloAuthenticatorAttachment) credential.PublicKeyCredentialDescriptor {
+	t.Helper()
+
+	platform := attachment == WinHelloAuthenticatorAttachmentPlatform
+	inputs := &webauthn.CreateAuthenticationExtensionsClientInputs{
+		CreateCredentialPropertiesInputs: &webauthn.CreateCredentialPropertiesInputs{CredentialProperties: true},
+	}
+
+	if platform {
+		// Check cleanup support before creating a passkey.
+		require.NoError(t, requireWebAuthn(procWebAuthNDeletePlatformCredential))
 	} else {
-		wnd, err := hiddenwindow.New(slog.New(slog.DiscardHandler), "WebAuthn Tests")
-		if err != nil {
-			panic(err)
-		}
-		defer wnd.Close()
-
-		hWnd = wnd.WindowHandle()
-
-		m.Run()
-	}
-}
-
-func TestAuthenticatorMakePlatformCredential(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
+		inputs.PRFInputs = &webauthn.PRFInputs{}
 	}
 
-	credAttestation, err := MakeCredential(
-		hWnd,
-		[]byte("{}"),
-		credential.PublicKeyCredentialRpEntity{
-			ID:   "example.org",
-			Name: "Example RP",
-		},
-		credential.PublicKeyCredentialUserEntity{
-			ID:          []byte("john"),
-			Name:        "John Doe",
-			DisplayName: "John Doe",
-		},
-		[]credential.PublicKeyCredentialParameters{
-			{
-				Type:      credential.PublicKeyCredentialTypePublicKey,
-				Algorithm: cose.AlgorithmES256,
-			},
-		},
-		nil,
-		&webauthn.CreateAuthenticationExtensionsClientInputs{
-			CreateCredentialPropertiesInputs: &webauthn.CreateCredentialPropertiesInputs{
-				CredentialProperties: true,
-			},
-		},
-		&AuthenticatorMakeCredentialOptions{
-			AuthenticatorAttachment:         WinHelloAuthenticatorAttachmentPlatform,
+	name := "winhello-test-" + rand.Text()
+	created, err := MakeCredential(hwnd, []byte("{}"),
+		credential.PublicKeyCredentialRpEntity{ID: testRPID, Name: "WinHello Test"},
+		credential.PublicKeyCredentialUserEntity{ID: []byte(name), Name: name, DisplayName: "WinHello Test"},
+		[]credential.PublicKeyCredentialParameters{{Type: credential.PublicKeyCredentialTypePublicKey, Algorithm: cose.AlgorithmES256}},
+		nil, inputs, &AuthenticatorMakeCredentialOptions{
+			AuthenticatorAttachment:         attachment,
 			AttestationConveyancePreference: WinHelloAttestationConveyancePreferenceDirect,
-			RequireResidentKey:              true,
-		},
-	)
+			RequireResidentKey:              platform,
+		})
 	require.NoError(t, err)
 
-	// credProps
-	assert.Equal(t, new(true), credAttestation.ExtensionOutputs.CredentialProperties.ResidentKey)
+	if platform {
+		cleanupTestCredential(t, created.CredentialID, DeletePlatformCredential)
+	} else {
+		require.NotEmpty(t, created.CredentialID)
 
-	godump.Dump(credAttestation)
-}
-
-func TestGetPlatformAssertion(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
+		if !created.PRFEnabled {
+			t.Skip("security key did not enable PRF")
+		}
 	}
 
-	assertion, err := GetAssertion(
-		hWnd,
-		"example.org",
-		[]byte("{}"),
-		nil,
-		nil,
+	require.NotNil(t, created.ExtensionOutputs.CreateCredentialPropertiesOutputs)
+	assert.Equal(t, new(platform), created.ExtensionOutputs.CredentialProperties.ResidentKey)
+
+	return credential.PublicKeyCredentialDescriptor{ID: created.CredentialID, Type: credential.PublicKeyCredentialTypePublicKey}
+}
+
+func TestPlatformCredentialLifecycle(t *testing.T) {
+	hwnd := interactiveWindow(t)
+	created := createTestCredential(t, hwnd, WinHelloAuthenticatorAttachmentPlatform)
+	list, err := PlatformCredentialList(testRPID, false)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(list, func(item *WebAuthnCredentialDetails) bool {
+		return bytes.Equal(item.CredentialID, created.ID)
+	}))
+
+	assertion, err := GetAssertion(hwnd, testRPID, []byte("{}"), []credential.PublicKeyCredentialDescriptor{created}, nil,
 		&AuthenticatorGetAssertionOptions{
 			AuthenticatorAttachment:     WinHelloAuthenticatorAttachmentPlatform,
 			UserVerificationRequirement: WinHelloUserVerificationRequirementDiscouraged,
-			CredentialHints: []credential.PublicKeyCredentialHint{
-				credential.PublicKeyCredentialHintClientDevice,
-				credential.PublicKeyCredentialHintSecurityKey,
-				credential.PublicKeyCredentialHintHybrid,
-			},
-		},
-	)
+			CredentialHints:             []credential.PublicKeyCredentialHint{credential.PublicKeyCredentialHintClientDevice},
+		})
 	require.NoError(t, err)
-
-	godump.Dump(assertion)
+	assert.Equal(t, created.ID, assertion.Credential.ID)
 }
 
-func TestPlatformCredentialList(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
+func TestCrossPlatformPRF(t *testing.T) {
+	hwnd := interactiveWindow(t)
+	created := createTestCredential(t, hwnd, WinHelloAuthenticatorAttachmentCrossPlatform)
+	id := base64.RawURLEncoding.EncodeToString(created.ID)
+	inputs := &webauthn.GetAuthenticationExtensionsClientInputs{
+		PRFInputs: &webauthn.PRFInputs{PRF: webauthn.AuthenticationExtensionsPRFInputs{
+			EvalByCredential: map[string]webauthn.AuthenticationExtensionsPRFValues{id: {First: []byte("first")}},
+		}},
 	}
+	evaluate := func() []byte {
+		t.Helper()
 
-	list, err := PlatformCredentialList("", false)
-	require.NoError(t, err)
-	require.NotEmpty(t, list)
-
-	for _, cred := range list {
-		godump.Dump(cred)
-	}
-}
-
-func TestDeletePlatformCredential(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
-	}
-
-	list, err := PlatformCredentialList("example.org", false)
-	require.NoError(t, err)
-	require.Len(t, list, 1)
-
-	for _, cred := range list {
-		err = DeletePlatformCredential(cred.CredentialID)
+		assertion, err := GetAssertion(hwnd, testRPID, []byte("{}"), []credential.PublicKeyCredentialDescriptor{created}, inputs,
+			&AuthenticatorGetAssertionOptions{
+				AuthenticatorAttachment:     WinHelloAuthenticatorAttachmentCrossPlatform,
+				UserVerificationRequirement: WinHelloUserVerificationRequirementDiscouraged,
+				CredentialHints:             []credential.PublicKeyCredentialHint{credential.PublicKeyCredentialHintSecurityKey},
+			})
 		require.NoError(t, err)
+		require.Equal(t, created.ID, assertion.Credential.ID)
+		require.NotNil(t, assertion.ExtensionOutputs.GetPRFOutputs)
+		result := assertion.ExtensionOutputs.PRF.Results.First
+		require.Len(t, result, 32)
+
+		return result
 	}
+	first := evaluate()
+	assert.True(t, bytes.Equal(first, evaluate()), "PRF results differ")
 }
 
 func TestIsUserVerifyingPlatformAuthenticatorAvailable(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
-	}
+	requireInteractiveTest(t)
 
 	available, err := IsUserVerifyingPlatformAuthenticatorAvailable()
 	require.NoError(t, err)
-
 	assert.True(t, available)
 }
 
-// TestAuthenticatorMakeCrossPlatformCredential creates a non-residential credential to save space on authenticator.
-func TestAuthenticatorMakeCrossPlatformCredential(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
-	}
-
-	credAttestation, err := MakeCredential(
-		hWnd,
-		[]byte("{}"),
-		credential.PublicKeyCredentialRpEntity{
-			ID:   "example.org",
-			Name: "Example RP",
-		},
-		credential.PublicKeyCredentialUserEntity{
-			ID:          []byte("john"),
-			Name:        "John Doe",
-			DisplayName: "John Doe",
-		},
-		[]credential.PublicKeyCredentialParameters{
-			{
-				Type:      credential.PublicKeyCredentialTypePublicKey,
-				Algorithm: cose.AlgorithmES256,
-			},
-		},
-		nil,
-		&webauthn.CreateAuthenticationExtensionsClientInputs{
-			CreateCredentialPropertiesInputs: &webauthn.CreateCredentialPropertiesInputs{
-				CredentialProperties: true,
-			},
-		},
-		&AuthenticatorMakeCredentialOptions{
-			AuthenticatorAttachment:         WinHelloAuthenticatorAttachmentCrossPlatform,
-			AttestationConveyancePreference: WinHelloAttestationConveyancePreferenceDirect,
-		},
-	)
-	require.NoError(t, err)
-
-	// credProps
-	assert.Equal(t, new(false), credAttestation.ExtensionOutputs.CredentialProperties.ResidentKey)
-
-	godump.Dump(credAttestation)
-}
-
-// TestAuthenticatorGetCrossPlatformAssertion uses previously created credential ID to test deterministic PRF output.
-// Value was compared with various
-func TestAuthenticatorGetCrossPlatformAssertion(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
-	}
-
-	credIDStr := "ruDDeY_rT2Jv25HOJCY5LhTUXlX1DrIaAYVTXrumUtU5qNvr9uo77UekHDMiu1TEIRgw20ptOx841RsVZl--iofFQXkc0vIZ0-gpXZtw5g138QI0a1d4WBQbF7F1PbpC"
-	credID, err := base64.RawURLEncoding.DecodeString(credIDStr)
-	require.NoError(t, err)
-
-	assertion, err := GetAssertion(
-		hWnd,
-		"example.org",
-		[]byte("{}"),
-		[]credential.PublicKeyCredentialDescriptor{
-			{
-				ID:   credID,
-				Type: credential.PublicKeyCredentialTypePublicKey,
-			},
-		},
-		&webauthn.GetAuthenticationExtensionsClientInputs{
-			PRFInputs: &webauthn.PRFInputs{
-				PRF: webauthn.AuthenticationExtensionsPRFInputs{
-					EvalByCredential: map[string]webauthn.AuthenticationExtensionsPRFValues{
-						credIDStr: {
-							First: []byte("first"),
-						},
-					},
-				},
-			},
-		},
-		&AuthenticatorGetAssertionOptions{
-			AuthenticatorAttachment:     WinHelloAuthenticatorAttachmentCrossPlatform,
-			UserVerificationRequirement: WinHelloUserVerificationRequirementDiscouraged,
-			CredentialHints: []credential.PublicKeyCredentialHint{
-				credential.PublicKeyCredentialHintClientDevice,
-				credential.PublicKeyCredentialHintSecurityKey,
-				credential.PublicKeyCredentialHintHybrid,
-			},
-		},
-	)
-	require.NoError(t, err)
-
-	// prf
-	require.NotNil(t, assertion.ExtensionOutputs.GetPRFOutputs)
-	assert.Equal(
-		t,
-		[]byte{
-			0x1d, 0x6, 0x7d, 0xaf, 0x7e, 0xec, 0xc2, 0x17,
-			0x1b, 0x24, 0x4d, 0xc8, 0x52, 0x1, 0x18, 0x1f,
-			0x92, 0xc, 0xe0, 0xcc, 0xcd, 0xa5, 0x6b, 0x9e,
-			0x12, 0xfc, 0x6d, 0xab, 0xaf, 0x6, 0x10, 0x5c,
-		},
-		assertion.ExtensionOutputs.PRF.Results.First,
-	)
-
-	godump.Dump(assertion)
-}
-
 func TestAuthenticatorList(t *testing.T) {
-	if !runWinHelloTests() {
-		t.Skip("Skipping test because WINHELLO_TESTS is not set")
-	}
+	requireInteractiveTest(t)
 
 	list, err := AuthenticatorList()
 	require.NoError(t, err)
-
-	for _, auth := range list {
-		godump.Dump(auth)
-	}
+	assert.NotEmpty(t, list)
 }

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"crypto"
 	"errors"
+	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/fxamacker/cbor/v2"
@@ -133,15 +135,12 @@ func PluginAddAuthenticator(winHelloOpts *PluginAddAuthenticatorOptions) ([]byte
 	opts.CbAuthenticatorInfo = uint32(len(authenticatorInfo))
 	opts.PbAuthenticatorInfo = unsafe.SliceData(authenticatorInfo)
 
-	if len(winHelloOpts.SupportedRPIDs) > 0 {
-		supportedRPIDs := make([]*uint16, len(winHelloOpts.SupportedRPIDs))
-		for i, rp := range winHelloOpts.SupportedRPIDs {
-			supportedRPIDs[i] = windows.StringToUTF16Ptr(rp)
-		}
-
-		opts.CSupportedRpIds = uint32(len(supportedRPIDs))
-		opts.PpwszSupportedRpIds = unsafe.SliceData(supportedRPIDs)
+	opts.PpwszSupportedRpIds, err = utf16List(winHelloOpts.SupportedRPIDs)
+	if err != nil {
+		return nil, fmt.Errorf("supported RP IDs: %w", err)
 	}
+
+	opts.CSupportedRpIds = uint32(len(winHelloOpts.SupportedRPIDs))
 
 	var addAuthenticatorResponsePtr *_WEBAUTHN_PLUGIN_ADD_AUTHENTICATOR_RESPONSE
 
@@ -247,15 +246,12 @@ func PluginUpdateAuthenticatorDetails(winHelloOpts *PluginUpdateAuthenticatorDet
 	opts.CbAuthenticatorInfo = uint32(len(authenticatorInfo))
 	opts.PbAuthenticatorInfo = unsafe.SliceData(authenticatorInfo)
 
-	if len(winHelloOpts.SupportedRPIDs) > 0 {
-		supportedRPIDs := make([]*uint16, len(winHelloOpts.SupportedRPIDs))
-		for i, rp := range winHelloOpts.SupportedRPIDs {
-			supportedRPIDs[i] = windows.StringToUTF16Ptr(rp)
-		}
-
-		opts.CSupportedRpIds = uint32(len(supportedRPIDs))
-		opts.PpwszSupportedRpIds = unsafe.SliceData(supportedRPIDs)
+	opts.PpwszSupportedRpIds, err = utf16List(winHelloOpts.SupportedRPIDs)
+	if err != nil {
+		return fmt.Errorf("supported RP IDs: %w", err)
 	}
+
+	opts.CSupportedRpIds = uint32(len(winHelloOpts.SupportedRPIDs))
 
 	r1, _, _ := procWebAuthNPluginUpdateAuthenticatorDetails.Call(
 		uintptr(unsafe.Pointer(opts)),
@@ -451,11 +447,21 @@ func PluginPerformUserVerification(winHelloOpts *PluginUserVerificationRequestOp
 		return nil, err
 	}
 
+	username, err := windows.UTF16PtrFromString(winHelloOpts.Username)
+	if err != nil {
+		return nil, fmt.Errorf("username: %w", err)
+	}
+
+	hint, err := windows.UTF16PtrFromString(winHelloOpts.DisplayHint)
+	if err != nil {
+		return nil, fmt.Errorf("display hint: %w", err)
+	}
+
 	userVerificationRequest := &_WEBAUTHN_PLUGIN_USER_VERIFICATION_REQUEST{
 		Hwnd:               uintptr(winHelloOpts.WindowHandle),
 		RguidTransactionId: (*_GUID)(&guidTransactionID),
-		PwszUsername:       windows.StringToUTF16Ptr(winHelloOpts.Username),
-		PwszDisplayHint:    windows.StringToUTF16Ptr(winHelloOpts.DisplayHint),
+		PwszUsername:       username,
+		PwszDisplayHint:    hint,
 	}
 
 	var (
@@ -584,7 +590,7 @@ func PluginEncodeMakeCredentialResponse(decodedResponse *WinHelloMakeCredentialR
 	pCredAttestation := new(_WEBAUTHN_CREDENTIAL_ATTESTATION)
 	pCredAttestation.DwVersion = currVer.credentialAttestation
 
-	if decodedResponse.AuthenticatorMakeCredentialResponse == nil {
+	if decodedResponse == nil || decodedResponse.AuthenticatorMakeCredentialResponse == nil {
 		return nil, errors.New("invalid make credential response")
 	}
 
@@ -662,6 +668,11 @@ func PluginEncodeMakeCredentialResponse(decodedResponse *WinHelloMakeCredentialR
 		}
 
 		if att, ok := decodedResponse.TPMAttestationStatementFormat(); ok {
+			version, err := windows.UTF16PtrFromString(att.Version)
+			if err != nil {
+				return nil, fmt.Errorf("TPM version: %w", err)
+			}
+
 			x509Chain := make([]_WEBAUTHN_X5C, len(att.X509Chain))
 			for i, x5c := range att.X509Chain {
 				x509Chain[i] = _WEBAUTHN_X5C{
@@ -677,7 +688,7 @@ func PluginEncodeMakeCredentialResponse(decodedResponse *WinHelloMakeCredentialR
 				PbSignature: unsafe.SliceData(att.Signature),
 				CX5c:        uint32(len(x509Chain)),
 				PX5c:        unsafe.SliceData(x509Chain),
-				PwszVer:     windows.StringToUTF16Ptr(att.Version),
+				PwszVer:     version,
 				CbCertInfo:  uint32(len(att.CertInfo)),
 				PbCertInfo:  unsafe.SliceData(att.CertInfo),
 				CbPubArea:   uint32(len(att.PubArea)),
@@ -765,99 +776,9 @@ func PluginEncodeGetAssertionResponse(decodedResponse *CTAPCBORGetAssertionRespo
 		return nil, err
 	}
 
-	if decodedResponse.WinHelloGetAssertionResponse == nil {
-		return nil, errors.New("invalid get assertion response")
-	}
-
-	pGetAssertionResponse := new(_WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE)
-
-	pGetAssertionResponse.WebAuthNAssertion = _WEBAUTHN_ASSERTION{
-		DwVersion:           currVer.assertion,
-		CbAuthenticatorData: uint32(len(decodedResponse.AuthDataRaw)),
-		PbAuthenticatorData: unsafe.SliceData(decodedResponse.AuthDataRaw),
-		CbSignature:         uint32(len(decodedResponse.Signature)),
-		PbSignature:         unsafe.SliceData(decodedResponse.Signature),
-		Credential: _WEBAUTHN_CREDENTIAL{
-			DwVersion:          currVer.credential,
-			CbId:               uint32(len(decodedResponse.Credential.ID)),
-			PbId:               unsafe.SliceData(decodedResponse.Credential.ID),
-			PwszCredentialType: windows.StringToUTF16Ptr(string(decodedResponse.Credential.Type)),
-		},
-		Extensions:                   _WEBAUTHN_EXTENSIONS{},
-		CbCredLargeBlob:              uint32(len(decodedResponse.CredLargeBlob)),
-		PbCredLargeBlob:              unsafe.SliceData(decodedResponse.CredLargeBlob),
-		DwCredLargeBlobStatus:        uint32(decodedResponse.CredLargeBlobStatus),
-		DwUsedTransport:              transportsToFlags(decodedResponse.UsedTransport),
-		CbClientDataJSON:             uint32(len(decodedResponse.ClientDataJSON)),
-		PbClientDataJSON:             unsafe.SliceData(decodedResponse.ClientDataJSON),
-		CbAuthenticationResponseJSON: uint32(len(decodedResponse.AuthenticationResponseJSON)),
-		PbAuthenticationResponseJSON: unsafe.SliceData(decodedResponse.AuthenticationResponseJSON),
-	}
-
-	if decodedResponse.User != nil {
-		pGetAssertionResponse.WebAuthNAssertion.CbUserId = uint32(len(decodedResponse.User.ID))
-		pGetAssertionResponse.WebAuthNAssertion.PbUserId = unsafe.SliceData(decodedResponse.User.ID)
-	}
-
-	if decodedResponse.hmacSecret != nil {
-		pGetAssertionResponse.WebAuthNAssertion.PHmacSecret = &_WEBAUTHN_HMAC_SECRET_SALT{
-			CbFirst:  uint32(len(decodedResponse.hmacSecret.First)),
-			PbFirst:  unsafe.SliceData(decodedResponse.hmacSecret.First),
-			CbSecond: uint32(len(decodedResponse.hmacSecret.Second)),
-			PbSecond: unsafe.SliceData(decodedResponse.hmacSecret.Second),
-		}
-	}
-
-	if decodedResponse.UnsignedExtensionOutputs != nil {
-		encMode, _ := cbor.CTAP2EncOptions().EncMode()
-
-		unsignedExtensionOutputs, err := encMode.Marshal(decodedResponse.UnsignedExtensionOutputs)
-		if err != nil {
-			return nil, err
-		}
-
-		pGetAssertionResponse.CbUnsignedExtensionOutputs = uint32(len(unsignedExtensionOutputs))
-		pGetAssertionResponse.PbUnsignedExtensionOutputs = unsafe.SliceData(unsignedExtensionOutputs)
-	}
-
-	if user := decodedResponse.UserInformation; user != nil {
-		name, err := windows.UTF16PtrFromString(user.Name)
-		if err != nil {
-			return nil, err
-		}
-
-		icon, err := windows.UTF16PtrFromString(user.Icon)
-		if err != nil {
-			return nil, err
-		}
-
-		displayName, err := windows.UTF16PtrFromString(user.DisplayName)
-		if err != nil {
-			return nil, err
-		}
-
-		pGetAssertionResponse.PUserInformation = &_WEBAUTHN_USER_ENTITY_INFORMATION{
-			DwVersion:       currVer.userEntityInformation,
-			CbId:            uint32(len(user.ID)),
-			PbId:            unsafe.SliceData(user.ID),
-			PwszName:        name,
-			PwszIcon:        icon,
-			PwszDisplayName: displayName,
-		}
-	}
-
-	pGetAssertionResponse.DwNumberOfCredentials = uint32(decodedResponse.NumberOfCredentials)
-	pGetAssertionResponse.LUserSelected = int32(decodedResponse.UserSelected)
-
-	if decodedResponse.LargeBlobKey != nil {
-		pGetAssertionResponse.CbLargeBlobKey = uint32(len(decodedResponse.LargeBlobKey))
-		pGetAssertionResponse.PbLargeBlobKey = unsafe.SliceData(decodedResponse.LargeBlobKey)
-	}
-
-	// Priority over UnsignedExtensionOutputs inside WebAuthNAssertion
-	if decodedResponse.UnsignedExtensionOutputsRaw != nil {
-		pGetAssertionResponse.CbUnsignedExtensionOutputs = uint32(len(decodedResponse.UnsignedExtensionOutputsRaw))
-		pGetAssertionResponse.PbUnsignedExtensionOutputs = unsafe.SliceData(decodedResponse.UnsignedExtensionOutputsRaw)
+	pGetAssertionResponse, err := currVer.pluginAssertionResponse(decodedResponse)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
@@ -870,11 +791,119 @@ func PluginEncodeGetAssertionResponse(decodedResponse *CTAPCBORGetAssertionRespo
 		uintptr(unsafe.Pointer(&cbResp)),
 		uintptr(unsafe.Pointer(&pbResp)),
 	)
-	if hr := windows.Handle(r1); hr != windows.S_OK {
-		return nil, windows.Errno(hr)
+	if hr := windows.Errno(uint32(r1)); hr != 0 {
+		return nil, hr
 	}
 
 	defer windows.CoTaskMemFree(unsafe.Pointer(pbResp))
 
 	return bytes.Clone(unsafe.Slice(pbResp, cbResp)), nil
+}
+
+func (v *currentVersion) pluginAssertionResponse(decodedResponse *CTAPCBORGetAssertionResponse) (*_WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE, error) {
+	if decodedResponse == nil || decodedResponse.WinHelloGetAssertionResponse == nil || decodedResponse.AuthenticatorGetAssertionResponse == nil {
+		return nil, errors.New("invalid get assertion response")
+	}
+
+	typ, err := windows.UTF16PtrFromString(string(decodedResponse.Credential.Type))
+	if err != nil {
+		return nil, fmt.Errorf("credential type: %w", err)
+	}
+
+	pGetAssertionResponse := new(_WEBAUTHN_CTAPCBOR_GET_ASSERTION_RESPONSE)
+
+	pGetAssertionResponse.WebAuthNAssertion = _WEBAUTHN_ASSERTION{
+		DwVersion:           v.assertion,
+		CbAuthenticatorData: uint32(len(decodedResponse.AuthDataRaw)),
+		PbAuthenticatorData: unsafe.SliceData(decodedResponse.AuthDataRaw),
+		CbSignature:         uint32(len(decodedResponse.Signature)),
+		PbSignature:         unsafe.SliceData(decodedResponse.Signature),
+		Credential: _WEBAUTHN_CREDENTIAL{
+			DwVersion:          v.credential,
+			CbId:               uint32(len(decodedResponse.Credential.ID)),
+			PbId:               unsafe.SliceData(decodedResponse.Credential.ID),
+			PwszCredentialType: typ,
+		},
+		Extensions:                   _WEBAUTHN_EXTENSIONS{},
+		CbCredLargeBlob:              uint32(len(decodedResponse.CredLargeBlob)),
+		PbCredLargeBlob:              unsafe.SliceData(decodedResponse.CredLargeBlob),
+		DwCredLargeBlobStatus:        uint32(decodedResponse.CredLargeBlobStatus),
+		DwUsedTransport:              transportsToFlags(decodedResponse.UsedTransport),
+		CbClientDataJSON:             uint32(len(decodedResponse.ClientDataJSON)),
+		PbClientDataJSON:             unsafe.SliceData(decodedResponse.ClientDataJSON),
+		CbAuthenticationResponseJSON: uint32(len(decodedResponse.AuthenticationResponseJSON)),
+		PbAuthenticationResponseJSON: unsafe.SliceData(decodedResponse.AuthenticationResponseJSON),
+	}
+
+	base := decodedResponse.AuthenticatorGetAssertionResponse
+
+	user := decodedResponse.UserInformation
+	if user == nil {
+		user = base.User
+	}
+
+	if user != nil {
+		info, err := v.userInformation(*user)
+		if err != nil {
+			return nil, err
+		}
+
+		pGetAssertionResponse.PUserInformation = info
+		pGetAssertionResponse.WebAuthNAssertion.CbUserId = info.CbId
+		pGetAssertionResponse.WebAuthNAssertion.PbUserId = info.PbId
+	}
+
+	if decodedResponse.hmacSecret != nil {
+		pGetAssertionResponse.WebAuthNAssertion.PHmacSecret = &_WEBAUTHN_HMAC_SECRET_SALT{
+			CbFirst:  uint32(len(decodedResponse.hmacSecret.First)),
+			PbFirst:  unsafe.SliceData(decodedResponse.hmacSecret.First),
+			CbSecond: uint32(len(decodedResponse.hmacSecret.Second)),
+			PbSecond: unsafe.SliceData(decodedResponse.hmacSecret.Second),
+		}
+	}
+
+	count := decodedResponse.NumberOfCredentials
+	if count == 0 {
+		count = base.NumberOfCredentials
+	}
+
+	if count > math.MaxUint32 {
+		return nil, errors.New("number of credentials exceeds DWORD")
+	}
+
+	pGetAssertionResponse.DwNumberOfCredentials = uint32(count)
+
+	selected := decodedResponse.UserSelected
+	if selected == 0 && base.UserSelected {
+		selected = 1
+	}
+
+	if selected < -1 || selected > 1 {
+		return nil, errors.New("UserSelected must be -1, 0 or 1")
+	}
+
+	pGetAssertionResponse.LUserSelected = int32(selected)
+
+	key := decodedResponse.LargeBlobKey
+	if key == nil {
+		key = base.LargeBlobKey
+	}
+
+	pGetAssertionResponse.CbLargeBlobKey = uint32(len(key))
+	pGetAssertionResponse.PbLargeBlobKey = unsafe.SliceData(key)
+
+	outputs := decodedResponse.UnsignedExtensionOutputsRaw
+	if outputs == nil && base.UnsignedExtensionOutputs != nil {
+		encMode, _ := cbor.CTAP2EncOptions().EncMode()
+
+		outputs, err = encMode.Marshal(base.UnsignedExtensionOutputs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pGetAssertionResponse.CbUnsignedExtensionOutputs = uint32(len(outputs))
+	pGetAssertionResponse.PbUnsignedExtensionOutputs = unsafe.SliceData(outputs)
+
+	return pGetAssertionResponse, nil
 }

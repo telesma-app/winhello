@@ -4,6 +4,8 @@ package winhello
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"time"
 	"unsafe"
 
@@ -318,7 +320,7 @@ type WinHelloMakeCredentialResponse struct {
 	RegistrationResponseJSON []byte
 }
 
-func (a *_WEBAUTHN_CREDENTIAL_ATTESTATION) ToMakeCredentialResponse(extInputs *webauthn.CreateAuthenticationExtensionsClientInputs) (*WinHelloMakeCredentialResponse, error) {
+func (a *_WEBAUTHN_CREDENTIAL_ATTESTATION) toMakeCredentialResponse(extInputs *webauthn.CreateAuthenticationExtensionsClientInputs, requireLargeBlob bool) (*WinHelloMakeCredentialResponse, error) {
 	authDataRaw := bytes.Clone(unsafe.Slice(a.PbAuthenticatorData, a.CbAuthenticatorData))
 
 	authData, err := protocol.ParseMakeCredentialAuthData(authDataRaw)
@@ -454,6 +456,10 @@ func (a *_WEBAUTHN_CREDENTIAL_ATTESTATION) ToMakeCredentialResponse(extInputs *w
 				}
 			}
 		}
+	}
+
+	if requireLargeBlob && !winHelloResp.LargeBlobSupported {
+		return winHelloResp, fmt.Errorf("credential created without required largeBlob support: %w", errors.ErrUnsupported)
 	}
 
 	return winHelloResp, nil
