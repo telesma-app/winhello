@@ -155,7 +155,7 @@ For assertion field overrides, see [`CTAPCBORGetAssertionResponse`](types_plugin
 ## Development
 
 Default tests run without an authenticator. Hidden window tests need a Windows
-desktop. Plugin encoding tests skip unavailable Windows exports.
+desktop. Plugin encoding tests skip missing encoders and those that return `E_NOTIMPL`.
 
 ```powershell
 go test ./...

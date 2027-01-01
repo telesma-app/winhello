@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math"
 	"os"
 	"slices"
@@ -21,6 +22,7 @@ import (
 	"github.com/telesma-app/ctap/credential"
 	"github.com/telesma-app/ctap/extension"
 	"github.com/telesma-app/ctap/protocol"
+	"golang.org/x/sys/windows"
 )
 
 const clsid = "{1537ff70-8f94-495b-bad1-bcff96311d5f}"
@@ -109,11 +111,18 @@ func TestPluginGetOperationSigningPublicKey(t *testing.T) {
 	assert.NotEmpty(t, pubKey)
 }
 
-func TestPluginEncodeMakeCredentialResponse(t *testing.T) {
-	if err := requireWebAuthn(procWebAuthNEncodeMakeCredentialResponse); err != nil {
+func requirePluginEncoding(t *testing.T, err error) {
+	t.Helper()
+
+	// Windows Server can export encoder stubs that return E_NOTIMPL.
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, windows.Errno(windows.E_NOTIMPL)) {
 		t.Skip(err)
 	}
 
+	require.NoError(t, err)
+}
+
+func TestPluginEncodeMakeCredentialResponse(t *testing.T) {
 	b, err := hex.DecodeString("13d2cbaa54c70765984a2c06e961c05dbebc030509adb7f9b24fe39518885faa45000033b3eabb46cce24180bfae9e96fa6d2975cf006008172df33bb4e0a992eb2294d5f7d022f475f4429c4c2945707c9c0de078ea201a0fb90f30be44d93c808267f3b506fbcafb76293ce7fcb47c2488bfe1d0fc214734811d5e6a0bc901766f953e8e70ae1ae3ae647c88a4f3fe2cdd801b71d48ea50102032620012158206d21de7d8f97ea995b9163b190150c20b4f9b98ab622893cffbf896b217eba392258208e260991d7cdbf6f6dbb36dc718fab30bdfaa9aff33c30b5068f1822e33bf75e")
 	if err != nil {
 		t.Fatal(err)
@@ -126,9 +135,7 @@ func TestPluginEncodeMakeCredentialResponse(t *testing.T) {
 			AttestationStatement: map[string]any{},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requirePluginEncoding(t, err)
 
 	var response protocol.AuthenticatorMakeCredentialResponse
 	if err := cbor.Unmarshal(encodedResponse, &response); err != nil {
@@ -205,10 +212,6 @@ func TestPluginAssertionOptions(t *testing.T) {
 }
 
 func TestPluginEncodeGetAssertionResponse(t *testing.T) {
-	if err := requireWebAuthn(procWebAuthNEncodeGetAssertionResponse); err != nil {
-		t.Skip(err)
-	}
-
 	for _, tt := range []struct {
 		name     string
 		embedded bool
@@ -245,7 +248,7 @@ func TestPluginEncodeGetAssertionResponse(t *testing.T) {
 			}
 
 			encoded, err := PluginEncodeGetAssertionResponse(input)
-			require.NoError(t, err)
+			requirePluginEncoding(t, err)
 
 			var out protocol.AuthenticatorGetAssertionResponse
 			require.NoError(t, cbor.Unmarshal(encoded, &out))
