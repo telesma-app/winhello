@@ -7,11 +7,11 @@ import (
 	"encoding/base64"
 	"log/slog"
 
-	"github.com/goforj/godump"
 	"github.com/telesma-app/ctap/cose"
 	"github.com/telesma-app/ctap/credential"
 	"github.com/telesma-app/winhello"
 	"github.com/telesma-app/winhello/pkg/hiddenwindow"
+	"goforj.dev/godump"
 )
 
 func main() {
